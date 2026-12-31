@@ -1244,6 +1244,9 @@ mod tests {
 		let current = parent.path().join("current");
 		repo.worktree("current", &current, None)?;
 		repo.worktree("other", &parent.path().join("other"), None)?;
+		let gone = parent.path().join("gone");
+		repo.worktree("gone", &gone, None)?;
+		fs::remove_dir_all(gone)?;
 
 		// from a linked worktree, so main and current differ
 		let env = Environment::test_env();
@@ -1260,7 +1263,7 @@ mod tests {
 			Some(InternalEvent::CreateWorktree)
 		));
 
-		assert_eq!(popup.worktrees.len(), 3);
+		assert_eq!(popup.worktrees.len(), 4);
 		for (idx, worktree) in
 			popup.worktrees.clone().iter().enumerate()
 		{
@@ -1269,25 +1272,31 @@ mod tests {
 			press(&mut popup, delete.code, delete.modifiers)?;
 			let event = env.queue.pop();
 
-			if worktree.name.as_deref() == Some("other") {
-				assert!(matches!(
-					event,
-					Some(InternalEvent::ConfirmAction(
-						Action::DeleteWorktree { name, path, .. },
-					)) if name == "other" && path == worktree.path
-				));
-			} else {
-				let expected = if worktree.name.is_none() {
-					"main worktree"
-				} else {
-					"current worktree"
-				};
-				assert!(matches!(
-					event,
-					Some(InternalEvent::ShowErrorMsg(msg))
-						if msg.contains(expected)
-				));
-			}
+			let expected = match worktree.name.as_deref() {
+				Some(linked @ ("other" | "gone")) => {
+					assert!(matches!(
+						event,
+						Some(InternalEvent::ConfirmAction(
+							Action::DeleteWorktree {
+								name,
+								path,
+								is_valid,
+								..
+							},
+						)) if name == linked
+							&& path == worktree.path
+							&& is_valid == (linked == "other")
+					));
+					continue;
+				}
+				None => "main worktree",
+				Some(_) => "current worktree",
+			};
+			assert!(matches!(
+				event,
+				Some(InternalEvent::ShowErrorMsg(msg))
+					if msg.contains(expected)
+			));
 		}
 
 		Ok(())

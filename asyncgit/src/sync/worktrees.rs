@@ -366,13 +366,6 @@ pub fn remove_worktree(
 		));
 	}
 
-	if is_inside(repo.commondir(), path) {
-		return Err(Error::Generic(
-			"the repository itself is inside this worktree"
-				.to_string(),
-		));
-	}
-
 	let link = git_link(path, &admin);
 
 	if entry_only && link == GitLink::Owned {
@@ -382,6 +375,13 @@ pub fn remove_worktree(
 	}
 
 	if link == GitLink::Owned {
+		if is_inside(repo.commondir(), path) {
+			return Err(Error::Generic(
+				"the repository itself is inside this worktree"
+					.to_string(),
+			));
+		}
+
 		if let Some(nested) =
 			get_worktrees(repo_path)?.into_iter().find(|w| {
 				w.name.as_deref() != Some(name)
@@ -1106,6 +1106,36 @@ mod tests {
 			"repository itself",
 		);
 		assert!(store.join("HEAD").exists());
+
+		Ok(())
+	}
+
+	#[test]
+	fn stale_entry_around_the_repository_is_pruned() -> Result<()> {
+		let (dir, repo) = repo_init()?;
+		let main = main_path(&dir);
+		let path = create_worktree(&main, "holder")?;
+		let git_dir = repo.path().to_path_buf();
+		repo.config()?.set_bool("core.bare", true)?;
+		drop(repo);
+
+		let store = path.join("store");
+		fs::rename(git_dir, &store)?;
+		fs::write(
+			store.join("worktrees/holder/commondir"),
+			format!("{}\n", store.display()),
+		)?;
+		fs::remove_file(path.join(".git"))?;
+		let store_path = RepoPath::Path(store.clone());
+
+		assert_eq!(
+			remove(&store_path, "holder", NONE)?,
+			WorktreeRemoval::Removed
+		);
+
+		let repo = Repository::open(&store)?;
+		assert!(repo.find_worktree("holder").is_err());
+		assert!(has_branch(&repo, "holder"));
 
 		Ok(())
 	}
