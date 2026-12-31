@@ -54,7 +54,22 @@ impl InspectCommitOpen {
 	}
 }
 
+/// file to select once the commit has loaded
+pub struct FileTarget {
+	/// as typed, for the error message
+	pub name: String,
+	pub paths: Vec<String>,
+	pub line: Option<u32>,
+}
+
+/// what is still to be selected, waiting on async loads
+enum Jump {
+	File(FileTarget),
+	Line(u32),
+}
+
 pub struct InspectCommitPopup {
+	jump: Option<Jump>,
 	queue: Queue,
 	open_request: Option<InspectCommitOpen>,
 	diff: DiffComponent,
@@ -143,6 +158,11 @@ impl Component for InspectCommitPopup {
 
 	fn event(&mut self, ev: &Event) -> Result<EventState> {
 		if self.is_visible() {
+			// never override what the user navigated to while loading
+			if matches!(ev, Event::Key(_)) {
+				self.jump = None;
+			}
+
 			if event_pump(ev, self.components_mut().as_mut_slice())?
 				.is_consumed()
 			{
@@ -224,6 +244,7 @@ impl InspectCommitPopup {
 			details: CommitDetailsComponent::new(env),
 			diff: DiffComponent::new(env, true),
 			open_request: None,
+			jump: None,
 			git_diff: AsyncDiff::new(
 				env.repo.borrow().clone(),
 				&env.sender_git,
@@ -240,6 +261,64 @@ impl InspectCommitPopup {
 		self.show()?;
 
 		Ok(())
+	}
+
+	///
+	pub fn open_at(
+		&mut self,
+		open: InspectCommitOpen,
+		target: Option<FileTarget>,
+	) -> Result<()> {
+		self.jump = target.map(Jump::File);
+		self.open(open)
+	}
+
+	#[cfg(test)]
+	pub fn position(&self) -> (Option<String>, Option<u32>) {
+		(
+			self.details.files().selection_file().map(|f| f.path),
+			self.diff
+				.focused()
+				.then(|| self.diff.selected_new_lineno())
+				.flatten(),
+		)
+	}
+
+	fn select_target_file(&mut self) {
+		if self.details.files().is_pending() {
+			return;
+		}
+
+		match self.jump.take() {
+			Some(Jump::File(target)) => {
+				let files = self.details.files_mut();
+
+				if target
+					.paths
+					.iter()
+					.any(|path| files.select_file(path))
+				{
+					self.jump = target.line.map(Jump::Line);
+				} else {
+					self.queue.push(InternalEvent::ShowErrorMsg(
+						format!(
+							"file not found in commit: {}",
+							target.name
+						),
+					));
+				}
+			}
+			other => self.jump = other,
+		}
+	}
+
+	fn select_target_line(&mut self) {
+		if let Some(Jump::Line(line)) = self.jump {
+			self.jump = None;
+			self.details.focus(false);
+			self.diff.focus(true);
+			self.diff.select_new_line(line);
+		}
 	}
 
 	///
@@ -282,6 +361,7 @@ impl InspectCommitPopup {
 					{
 						if params == diff_params {
 							self.diff.update(f.path, false, last);
+							self.select_target_line();
 							return Ok(());
 						}
 					}
@@ -304,6 +384,7 @@ impl InspectCommitPopup {
 				Some(request.commit_id.into()),
 				request.tags.as_ref(),
 			)?;
+			self.select_target_file();
 			self.update_diff()?;
 		}
 

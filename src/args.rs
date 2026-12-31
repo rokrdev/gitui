@@ -9,7 +9,7 @@ use simplelog::{Config, LevelFilter, WriteLogger};
 use std::{
 	env,
 	fs::{self, File},
-	path::PathBuf,
+	path::{Component, Path, PathBuf},
 };
 
 const BUG_REPORT_FLAG_ID: &str = "bugreport";
@@ -23,14 +23,83 @@ const WATCHER_FLAG_ID: &str = "watcher";
 const KEY_BINDINGS_FLAG_ID: &str = "key_bindings";
 const KEY_SYMBOLS_FLAG_ID: &str = "key_symbols";
 const REVISION_ARG_ID: &str = "revision";
+const REVISION_FILE_ARG_ID: &str = "revision_file";
 const DEFAULT_THEME: &str = "theme.ron";
 const DEFAULT_GIT_DIR: &str = ".";
+
+/// `<file>[:<line>]` to select in the commit given by `revision`
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RevisionFile {
+	pub path: String,
+	pub line: Option<u32>,
+}
+
+impl RevisionFile {
+	fn parse(arg: &str) -> Self {
+		if let Some((path, line)) = arg.rsplit_once(':') {
+			if let Ok(line) = line.parse() {
+				return Self {
+					path: path.to_string(),
+					line: Some(line),
+				};
+			}
+		}
+
+		Self {
+			path: arg.to_string(),
+			line: None,
+		}
+	}
+
+	/// repo relative paths `path` may stand for, best match first
+	pub fn candidates(
+		&self,
+		workdir: &Path,
+		cwd: &Path,
+	) -> Vec<String> {
+		let path = Path::new(&self.path);
+		// `./x` and `../x` explicitly mean the current directory
+		let explicit_cwd = matches!(
+			path.components().next(),
+			Some(Component::CurDir | Component::ParentDir)
+		);
+
+		let from_root =
+			(!explicit_cwd).then(|| repo_path(path)).flatten();
+		let from_cwd = cwd
+			.strip_prefix(workdir)
+			.ok()
+			.and_then(|dir| repo_path(&dir.join(path)))
+			.or_else(|| repo_path(path.strip_prefix(workdir).ok()?));
+
+		from_root.into_iter().chain(from_cwd).collect()
+	}
+}
+
+/// lexical, because the file may not exist in the working directory
+fn repo_path(path: &Path) -> Option<String> {
+	let mut parts = Vec::new();
+
+	for component in path.components() {
+		match component {
+			Component::Normal(part) => parts.push(part.to_str()?),
+			Component::CurDir => (),
+			Component::ParentDir => {
+				parts.pop()?;
+			}
+			Component::RootDir | Component::Prefix(_) => return None,
+		}
+	}
+
+	(!parts.is_empty()).then(|| parts.join("/"))
+}
 
 #[derive(Clone)]
 pub struct CliArgs {
 	pub theme: PathBuf,
 	pub select_file: Option<PathBuf>,
 	pub revision: Option<String>,
+	pub revision_file: Option<RevisionFile>,
 	pub repo_path: RepoPath,
 	pub notify_watcher: bool,
 	pub key_bindings_path: Option<PathBuf>,
@@ -65,6 +134,9 @@ pub fn process_cmdline() -> Result<CliArgs> {
 		.map(PathBuf::from);
 	let revision =
 		arg_matches.get_one::<String>(REVISION_ARG_ID).cloned();
+	let revision_file = arg_matches
+		.get_one::<String>(REVISION_FILE_ARG_ID)
+		.map(|arg| RevisionFile::parse(arg));
 
 	let repo_path = if let Some(w) = workdir {
 		RepoPath::Workdir { gitdir, workdir: w }
@@ -100,6 +172,7 @@ pub fn process_cmdline() -> Result<CliArgs> {
 		theme,
 		select_file,
 		revision,
+		revision_file,
 		repo_path,
 		notify_watcher,
 		key_bindings_path,
@@ -128,6 +201,13 @@ fn app() -> ClapApp {
 				.help("Open the changes introduced by a commit")
 				.value_name("REVISION")
 				.index(1)
+				.num_args(1),
+		)
+		.arg(
+			Arg::new(REVISION_FILE_ARG_ID)
+				.help("Select a file, and optionally a line, of that commit")
+				.value_name("FILE[:LINE]")
+				.index(2)
 				.num_args(1),
 		)
 		.arg(
@@ -267,4 +347,48 @@ fn accepts_revision_as_positional_argument() {
 			.map(String::as_str),
 		Some("abc1234")
 	);
+}
+
+#[test]
+fn accepts_file_and_line_after_revision() {
+	let matches = app()
+		.try_get_matches_from(["gitui", "abc1234", "src/a.rs:12"])
+		.expect("file should parse");
+
+	assert_eq!(
+		matches
+			.get_one::<String>(REVISION_FILE_ARG_ID)
+			.map(|arg| RevisionFile::parse(arg)),
+		Some(RevisionFile {
+			path: "src/a.rs".into(),
+			line: Some(12)
+		})
+	);
+}
+
+#[test]
+fn only_a_numeric_suffix_is_a_line() {
+	for arg in ["src/a.rs", "a:b", "a.rs:"] {
+		assert_eq!(
+			RevisionFile::parse(arg),
+			RevisionFile {
+				path: arg.into(),
+				line: None
+			}
+		);
+	}
+}
+
+#[test]
+fn file_candidates_prefer_repo_root() {
+	let candidates = |path: &str, cwd: &str| {
+		RevisionFile::parse(path)
+			.candidates(Path::new("/repo"), Path::new(cwd))
+	};
+
+	assert_eq!(candidates("a.rs", "/repo/src"), ["a.rs", "src/a.rs"]);
+	assert_eq!(candidates("./a.rs", "/repo/src"), ["src/a.rs"]);
+	assert_eq!(candidates("../a.rs", "/repo/src"), ["a.rs"]);
+	assert_eq!(candidates("/repo/a.rs", "/else"), ["a.rs"]);
+	assert_eq!(candidates("a.rs", "/else"), ["a.rs"]);
 }

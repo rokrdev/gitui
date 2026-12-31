@@ -92,6 +92,16 @@ impl StatusTreeComponent {
 	}
 
 	///
+	pub const fn is_pending(&self) -> bool {
+		self.pending
+	}
+
+	/// returns false if there is no such file
+	pub fn select_file(&mut self, path: &str) -> bool {
+		self.tree.select_file(path)
+	}
+
+	///
 	pub const fn show_selection(&mut self, show: bool) {
 		self.show_selection = show;
 	}

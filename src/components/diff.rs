@@ -221,6 +221,42 @@ impl DiffComponent {
 		}
 	}
 
+	/// selects the line closest to `line` of the new file
+	pub fn select_new_line(&mut self, line: u32) {
+		let nearest = self.diff.as_ref().and_then(|diff| {
+			diff.hunks
+				.iter()
+				.flat_map(|hunk| hunk.lines.iter())
+				.enumerate()
+				.filter_map(|(i, l)| {
+					Some((l.position.new_lineno?.abs_diff(line), i))
+				})
+				.min()
+		});
+
+		if let Some((_, index)) = nearest {
+			self.update_selection(index);
+			// size of the last frame, the next draw keeps this position
+			self.vertical_scroll.center(
+				index,
+				self.lines_count(),
+				self.current_size.get().1.into(),
+			);
+		}
+	}
+
+	#[cfg(test)]
+	pub fn selected_new_lineno(&self) -> Option<u32> {
+		self.diff
+			.as_ref()?
+			.hunks
+			.iter()
+			.flat_map(|hunk| hunk.lines.iter())
+			.nth(self.selection.get_start())?
+			.position
+			.new_lineno
+	}
+
 	fn move_selection(&mut self, move_type: ScrollType) {
 		if let Some(diff) = &self.diff {
 			let max = diff.lines.saturating_sub(1);
@@ -966,7 +1002,9 @@ mod tests {
 	use crate::{
 		app::Environment, queue::InternalEvent, ui::style::Theme,
 	};
+	use asyncgit::sync::diff::Hunk;
 	use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+	use ratatui::{backend::TestBackend, Terminal};
 	use std::io::Write;
 	use std::rc::Rc;
 	use tempfile::NamedTempFile;
@@ -1031,6 +1069,55 @@ mod tests {
 					theme.diff_line(diff_line.line_type, false)
 				)
 			);
+		}
+	}
+
+	#[test]
+	fn jumping_to_a_line_keeps_context_around_it() {
+		let lines: Vec<DiffLine> = (1..=100)
+			.map(|i| DiffLine {
+				content: format!("line{i:03}").into(),
+				line_type: DiffLineType::None,
+				position: DiffLinePosition {
+					old_lineno: Some(i),
+					new_lineno: Some(i),
+				},
+			})
+			.collect();
+		let file_diff = FileDiff {
+			lines: lines.len(),
+			hunks: vec![Hunk {
+				header_hash: 0,
+				lines,
+			}],
+			..Default::default()
+		};
+		let mut terminal =
+			Terminal::new(TestBackend::new(20, 12)).unwrap();
+		let mut rows = |diff: &DiffComponent| -> Vec<String> {
+			terminal
+				.draw(|f| diff.draw(f, f.area()).unwrap())
+				.unwrap()
+				.buffer
+				.content
+				.chunks(20)
+				.map(|row| row.iter().map(|c| c.symbol()).collect())
+				.collect()
+		};
+
+		for (target, first, last) in [(50, 45, 54), (100, 91, 100)] {
+			let env = Environment::test_env();
+			let mut diff = DiffComponent::new(&env, true);
+			diff.focus(true);
+			diff.clear(true);
+			rows(&diff);
+
+			diff.update("a".into(), false, file_diff.clone());
+			diff.select_new_line(target);
+			let rows = rows(&diff);
+
+			assert!(rows[1].contains(&format!("line{first:03}")));
+			assert!(rows[10].contains(&format!("line{last:03}")));
 		}
 	}
 

@@ -14,7 +14,7 @@ use crate::{
 		AppOption, BlameFilePopup, BranchListPopup,
 		CheckoutOptionPopup, CommitPopup, CompareCommitsPopup,
 		ConfirmPopup, CreateBranchPopup, CreateRemotePopup,
-		ExternalEditorPopup, FetchPopup, FileRevlogPopup,
+		ExternalEditorPopup, FetchPopup, FileRevlogPopup, FileTarget,
 		FuzzyFindPopup, GotoLinePopup, HelpPopup, InspectCommitOpen,
 		InspectCommitPopup, LogSearchPopupPopup, MsgPopup,
 		OptionsPopup, PullPopup, PushPopup, PushTagsPopup,
@@ -186,6 +186,21 @@ impl App {
 				)
 			})
 			.transpose()?;
+		let file_target = cliargs.revision_file.map(|file| {
+			let canonical = |path: &Path| {
+				path.canonicalize().unwrap_or_else(|_| path.into())
+			};
+			let cwd = std::env::current_dir().unwrap_or_default();
+
+			FileTarget {
+				paths: file.candidates(
+					&canonical(Path::new(&repo_path_text)),
+					&canonical(&cwd),
+				),
+				name: file.path,
+				line: file.line,
+			}
+		});
 
 		let mut select_file: Option<PathBuf> = None;
 		let tab = if let Some(file) = cliargs.select_file {
@@ -264,8 +279,10 @@ impl App {
 		let tab = if tab < app.get_tabs().len() { tab } else { 0 };
 		app.set_tab(tab)?;
 		if let Some(commit_id) = initial_commit {
-			app.inspect_commit_popup
-				.open(InspectCommitOpen::new(commit_id))?;
+			app.inspect_commit_popup.open_at(
+				InspectCommitOpen::new(commit_id),
+				file_target,
+			)?;
 		}
 
 		Ok(app)
@@ -509,6 +526,18 @@ impl App {
 	#[cfg(test)]
 	pub fn is_inspecting_commit(&self) -> bool {
 		self.inspect_commit_popup.is_visible()
+	}
+
+	#[cfg(test)]
+	pub fn inspected_position(
+		&self,
+	) -> (Option<String>, Option<u32>) {
+		self.inspect_commit_popup.position()
+	}
+
+	#[cfg(test)]
+	pub fn is_showing_msg(&self) -> bool {
+		self.msg_popup.is_visible()
 	}
 
 	#[cfg(test)]

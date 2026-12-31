@@ -163,6 +163,33 @@ impl StatusTree {
 		})
 	}
 
+	/// selects a file, expanding its parent folders
+	pub fn select_file(&mut self, path: &str) -> bool {
+		let Some(index) = self.tree.items().iter().position(|item| {
+			matches!(item.kind, FileTreeItemKind::File(_))
+				&& item.info.full_path == path
+		}) else {
+			return false;
+		};
+
+		// outermost first, so inner folders are visible when expanded
+		for i in 0..index {
+			let item = &self.tree[i];
+			let parent = item.info.full_path.clone();
+
+			if item.kind
+				== FileTreeItemKind::Path(PathCollapsed(true))
+				&& path.starts_with(&format!("{parent}/"))
+			{
+				self.expand(&parent, i);
+			}
+		}
+
+		self.selection = Some(index);
+
+		true
+	}
+
 	///
 	pub fn selected_item(&self) -> Option<FileTreeItem> {
 		self.selection.map(|i| self.tree[i].clone())
@@ -789,6 +816,21 @@ mod tests {
 				true,
 			]
 		);
+	}
+
+	#[test]
+	fn test_select_file_expands_parents() {
+		let mut res = StatusTree::default();
+		res.update(&string_vec_to_status(&["a/b/c", "a/d"]))
+			.unwrap();
+		res.collapse("a/b", 1);
+		res.collapse("a", 0);
+
+		assert!(!res.select_file("a/b"));
+		assert!(res.select_file("a/b/c"));
+
+		assert_eq!(res.selection, Some(2));
+		assert_eq!(get_visible(&res), vec![true; 4]);
 	}
 
 	#[test]

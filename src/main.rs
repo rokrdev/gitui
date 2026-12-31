@@ -208,6 +208,7 @@ fn main() -> Result<()> {
 					repo_path: p,
 					select_file: None,
 					revision: None,
+					revision_file: None,
 					theme: args.theme,
 					notify_watcher: args.notify_watcher,
 					key_bindings_path: args.key_bindings_path,

@@ -223,8 +223,11 @@ mod tests {
 	use ratatui::{backend::TestBackend, Terminal};
 
 	use crate::{
-		args::CliArgs, gitui::Gitui, keys::KeyConfig,
-		ui::style::Theme, AsyncNotification, Updater,
+		args::{CliArgs, RevisionFile},
+		gitui::Gitui,
+		keys::KeyConfig,
+		ui::style::Theme,
+		AsyncNotification, Updater,
 	};
 
 	// Macro adapted from: https://insta.rs/docs/cmd/
@@ -252,6 +255,7 @@ mod tests {
 			theme: PathBuf::from("theme.ron"),
 			select_file: None,
 			revision: None,
+			revision_file: None,
 			repo_path: path,
 			notify_watcher: false,
 			key_bindings_path: None,
@@ -321,6 +325,7 @@ mod tests {
 			theme: PathBuf::from("theme.ron"),
 			select_file: None,
 			revision: None,
+			revision_file: None,
 			repo_path: RepoPath::Path(temp_dir.path().to_path_buf()),
 			notify_watcher: false,
 			key_bindings_path: None,
@@ -352,6 +357,7 @@ mod tests {
 			theme: PathBuf::from("theme.ron"),
 			select_file: None,
 			revision: Some(revision),
+			revision_file: None,
 			repo_path,
 			notify_watcher: false,
 			key_bindings_path: None,
@@ -366,5 +372,148 @@ mod tests {
 
 		assert!(gitui.app.is_inspecting_commit());
 		gitui.drain_pending_git();
+	}
+
+	/// commit changing lines 2 and 20 of `dir/b`, plus file `a`
+	fn open_at(
+		path: &str,
+		line: Option<u32>,
+	) -> anyhow::Result<(tempfile::TempDir, Gitui)> {
+		let (temp_dir, _repo) = repo_init_suffix(Some("-jump"));
+		let repo_path: RepoPath =
+			temp_dir.path().to_str().unwrap().into();
+		let commit = |changed: bool| -> anyhow::Result<String> {
+			let content: String = (1..=30)
+				.map(|i| {
+					if changed && (i == 2 || i == 20) {
+						format!("changed {i}\n")
+					} else {
+						format!("{i}\n")
+					}
+				})
+				.collect();
+			std::fs::create_dir_all(temp_dir.path().join("dir"))?;
+			std::fs::write(temp_dir.path().join("dir/b"), content)?;
+			if changed {
+				std::fs::write(temp_dir.path().join("a"), "a\n")?;
+			}
+			for file in ["a", "dir/b"] {
+				if temp_dir.path().join(file).exists() {
+					asyncgit::sync::stage_add_file(
+						&repo_path,
+						std::path::Path::new(file),
+					)?;
+				}
+			}
+			Ok(asyncgit::sync::commit(&repo_path, "c")?.to_string())
+		};
+		commit(false)?;
+		let revision = commit(true)?;
+
+		let cliargs = CliArgs {
+			theme: PathBuf::from("theme.ron"),
+			select_file: None,
+			revision: Some(revision),
+			revision_file: Some(RevisionFile {
+				path: path.into(),
+				line,
+			}),
+			repo_path,
+			notify_watcher: false,
+			key_bindings_path: None,
+			key_symbols_path: None,
+		};
+
+		let gitui = Gitui::new(
+			cliargs,
+			Theme::init(&PathBuf::new()),
+			&KeyConfig::default(),
+			Updater::Ticker,
+		)?;
+
+		Ok((temp_dir, gitui))
+	}
+
+	fn load(gitui: &mut Gitui) {
+		// pending counters drop before the notification is sent
+		while let Ok(event) = gitui
+			.rx_git
+			.recv_timeout(std::time::Duration::from_millis(500))
+		{
+			gitui.update_async(AsyncNotification::Git(event));
+		}
+	}
+
+	#[test]
+	fn gitui_selects_revision_file_and_line() -> anyhow::Result<()> {
+		for (line, expected) in [
+			(None, None),
+			(Some(20), Some(20)),
+			// between the hunks ending at 5 and starting at 17
+			(Some(8), Some(5)),
+			(Some(999), Some(23)),
+		] {
+			let (_temp_dir, mut gitui) = open_at("dir/b", line)?;
+			load(&mut gitui);
+
+			assert_eq!(
+				gitui.app.inspected_position(),
+				(Some("dir/b".into()), expected)
+			);
+			assert!(!gitui.app.is_showing_msg());
+		}
+
+		Ok(())
+	}
+
+	#[test]
+	fn gitui_reports_file_missing_from_revision() -> anyhow::Result<()>
+	{
+		let (_temp_dir, mut gitui) = open_at("nope", Some(3))?;
+		load(&mut gitui);
+
+		assert!(gitui.app.is_inspecting_commit());
+		assert!(gitui.app.is_showing_msg());
+
+		Ok(())
+	}
+
+	#[test]
+	fn gitui_keeps_user_navigation_while_loading(
+	) -> anyhow::Result<()> {
+		let (_temp_dir, mut gitui) = open_at("dir/b", Some(20))?;
+		gitui.input_event(KeyCode::Down, KeyModifiers::empty());
+		load(&mut gitui);
+
+		assert_eq!(
+			gitui.app.inspected_position(),
+			(Some("a".into()), None)
+		);
+
+		Ok(())
+	}
+
+	#[test]
+	fn gitui_keeps_user_navigation_while_diff_loads(
+	) -> anyhow::Result<()> {
+		let (_temp_dir, mut gitui) = open_at("dir/b", Some(20))?;
+		loop {
+			let event = gitui
+				.rx_git
+				.recv_timeout(std::time::Duration::from_secs(5))?;
+			gitui.update_async(AsyncNotification::Git(event));
+			if event == AsyncGitNotification::CommitFiles {
+				break;
+			}
+		}
+		gitui.input_event(KeyCode::Down, KeyModifiers::empty());
+		load(&mut gitui);
+
+		assert_eq!(
+			gitui.app.inspected_position(),
+			(Some("dir/b".into()), None)
+		);
+
+		Ok(())
 	}
 }

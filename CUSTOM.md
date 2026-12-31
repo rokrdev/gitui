@@ -45,3 +45,18 @@ gitui HEAD~2
 
 GitUI starts with its existing commit-inspection view open, showing the commit
 metadata, changed files, and diff. An invalid revision exits with an error.
+
+Add a file, and optionally a line, to jump straight to it:
+
+```sh
+gitui d34db33 src/app.rs
+gitui d34db33 src/app.rs:120
+```
+
+The file is selected in the changed files tree. With `:<line>` the diff is
+focused and that line is selected. The number is the line in the file as of that
+commit, as `git blame --porcelain` reports it. A line outside the diff goes to
+the nearest diff line. The path is relative to the repository root, or to the
+current directory if that doesn't match. Start it with `./` to force the latter.
+A file the commit didn't change shows an error. Pressing a key while the commit
+is still loading cancels the jump.

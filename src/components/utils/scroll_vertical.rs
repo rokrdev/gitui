@@ -56,6 +56,11 @@ impl VerticalScroll {
 		true
 	}
 
+	pub fn center(&self, line: usize, lines: usize, height: usize) {
+		let top = line.saturating_sub(height / 2);
+		self.top.set(top.min(lines.saturating_sub(height)));
+	}
+
 	pub fn move_area_to_visible(
 		&self,
 		height: usize,

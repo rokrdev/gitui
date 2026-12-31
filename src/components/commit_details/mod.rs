@@ -120,6 +120,11 @@ impl CommitDetailsComponent {
 		&self.file_tree
 	}
 
+	///
+	pub const fn files_mut(&mut self) -> &mut StatusTreeComponent {
+		&mut self.file_tree
+	}
+
 	fn details_focused(&self) -> bool {
 		self.single_details.focused()
 			|| self.compare_details.focused()
