@@ -80,7 +80,6 @@ pub enum AppTabs {
 	Files,
 	Stashing,
 	Stashlist,
-	Worktrees,
 }
 
 ///

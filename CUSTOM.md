@@ -5,17 +5,16 @@ This fork follows the same branch convention as the personal Helix fork:
 - `master` mirrors upstream GitUI.
 - `custom` contains personal features and is the branch to build/install.
 
-## Worktree browser
+## Switching worktrees
 
-Press `6` to open the **Worktrees** tab. It lists the main checkout and every
-registered linked worktree, including each path, branch, HEAD, and state.
+Press `b` to open the branch popup and `Tab` to cycle to **Worktrees**. It
+lists the main checkout and every registered linked worktree with its branch,
+HEAD, state, and path. Press `f` to fuzzy-filter and `Enter` to switch. GitUI
+reopens the repository at that path so status and staging use the selected
+worktree's own index. Missing worktrees cannot be opened.
 
-Move with the normal list navigation keys and press `Enter` to open the selected
-worktree. GitUI reopens the repository at that path so status and staging use
-the selected worktree's own index.
-
-The direct tab key can be customized with `tab_worktrees` in
-`key_bindings.ron`.
+Pressing `Enter` on a local branch that is checked out in another worktree
+switches to that worktree instead of checking the branch out.
 
 ## Open a commit from the command line
 

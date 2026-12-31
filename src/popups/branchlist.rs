@@ -9,7 +9,8 @@ use crate::{
 	queue::{
 		Action, InternalEvent, NeedsUpdate, Queue, StackablePopupOpen,
 	},
-	strings, try_or_popup,
+	strings::{self, ellipsis_trim_start},
+	try_or_popup,
 	ui::{self, Size},
 };
 use anyhow::Result;
@@ -20,9 +21,10 @@ use asyncgit::{
 			checkout_remote_branch, BranchDetails, LocalBranch,
 			RemoteBranch,
 		},
-		checkout_branch, get_branches_info,
+		checkout_branch, get_branches_info, get_worktrees,
 		status::StatusType,
-		BranchInfo, BranchType, CommitId, RepoPathRef, RepoState,
+		BranchInfo, BranchType, CommitId, RepoPath, RepoPathRef,
+		RepoState, WorktreeInfo,
 	},
 	AsyncGitNotification,
 };
@@ -35,17 +37,35 @@ use ratatui::{
 	widgets::{Block, BorderType, Borders, Clear, Paragraph, Tabs},
 	Frame,
 };
-use std::cell::Cell;
+use std::{cell::Cell, path::PathBuf};
 use ui::style::SharedTheme;
 use unicode_truncate::UnicodeTruncateStr;
 
 use super::InspectCommitOpen;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ListTab {
+	Local,
+	Remote,
+	Worktrees,
+}
+
+impl ListTab {
+	const fn next(self) -> Self {
+		match self {
+			Self::Local => Self::Remote,
+			Self::Remote => Self::Worktrees,
+			Self::Worktrees => Self::Local,
+		}
+	}
+}
+
 ///
 pub struct BranchListPopup {
 	repo: RepoPathRef,
 	branches: Vec<BranchInfo>,
-	local: bool,
+	worktrees: Vec<WorktreeInfo>,
+	tab: ListTab,
 	has_remotes: bool,
 	visible: bool,
 	selection: u16,
@@ -134,13 +154,21 @@ impl Component for BranchListPopup {
 				self.selection_is_cur_branch();
 
 			if key_match(e, self.key_config.keys.enter) {
-				try_or_popup!(
-					self,
-					"switch branch error:",
-					self.switch_to_selected_branch()
-				);
+				if self.tab == ListTab::Worktrees {
+					try_or_popup!(
+						self,
+						"switch worktree error:",
+						self.open_selected_worktree()
+					);
+				} else {
+					try_or_popup!(
+						self,
+						"switch branch error:",
+						self.switch_to_selected_branch()
+					);
+				}
 			} else if key_match(e, self.key_config.keys.create_branch)
-				&& self.local
+				&& self.tab == ListTab::Local
 			{
 				self.queue.push(InternalEvent::CreateBranch);
 			} else if key_match(e, self.key_config.keys.rename_branch)
@@ -208,13 +236,8 @@ impl Component for BranchListPopup {
 				//do not consume if its the more key
 				return Ok(EventState::NotConsumed);
 			} else if key_match(e, self.key_config.keys.branch_find) {
-				let branches = self
-					.branches
-					.iter()
-					.map(|b| b.name.clone())
-					.collect();
 				self.queue.push(InternalEvent::OpenFuzzyFinder(
-					branches,
+					self.finder_items(),
 					FuzzyFinderTarget::Branches,
 				));
 			}
@@ -242,7 +265,8 @@ impl BranchListPopup {
 	pub fn new(env: &Environment) -> Self {
 		Self {
 			branches: Vec::new(),
-			local: true,
+			worktrees: Vec::new(),
+			tab: ListTab::Local,
 			has_remotes: false,
 			visible: false,
 			selection: 0,
@@ -283,7 +307,7 @@ impl BranchListPopup {
 				.move_selection(ScrollType::End)
 				.map(Into::into);
 		} else if key_match(e, self.key_config.keys.tab_toggle) {
-			self.local = !self.local;
+			self.tab = self.tab.next();
 			self.check_remotes();
 			self.update_branches()?;
 		}
@@ -315,10 +339,19 @@ impl BranchListPopup {
 	pub fn update_branches(&mut self) -> Result<()> {
 		if self.is_visible() {
 			self.check_remotes();
-			self.branches =
-				get_branches_info(&self.repo.borrow(), self.local)?;
+			// branch actions are guarded by `branches` being non-empty
+			self.branches.clear();
+			self.worktrees.clear();
+			if self.tab == ListTab::Worktrees {
+				self.worktrees = get_worktrees(&self.repo.borrow())?;
+			} else {
+				self.branches = get_branches_info(
+					&self.repo.borrow(),
+					self.tab == ListTab::Local,
+				)?;
+			}
 			//remove remote branch called `HEAD`
-			if !self.local {
+			if self.tab == ListTab::Remote {
 				self.branches
 					.iter()
 					.position(|b| b.name.ends_with("/HEAD"))
@@ -343,6 +376,66 @@ impl BranchListPopup {
 
 	const fn valid_selection(&self) -> bool {
 		!self.branches.is_empty()
+	}
+
+	fn len(&self) -> usize {
+		if self.tab == ListTab::Worktrees {
+			self.worktrees.len()
+		} else {
+			self.branches.len()
+		}
+	}
+
+	fn finder_items(&self) -> Vec<String> {
+		if self.tab == ListTab::Worktrees {
+			self.worktrees
+				.iter()
+				.map(|w| {
+					format!(
+						"{} {}",
+						w.branch.as_deref().unwrap_or("(detached)"),
+						w.path.display()
+					)
+				})
+				.collect()
+		} else {
+			self.branches.iter().map(|b| b.name.clone()).collect()
+		}
+	}
+
+	fn selected_worktree(&self) -> Option<&WorktreeInfo> {
+		self.worktrees.get(usize::from(self.selection))
+	}
+
+	fn can_open_selected_worktree(&self) -> bool {
+		self.selected_worktree()
+			.is_some_and(|w| w.is_valid && !w.is_current)
+	}
+
+	fn open_selected_worktree(&mut self) -> Result<()> {
+		if !self.can_open_selected_worktree() {
+			return Ok(());
+		}
+		let Some(path) =
+			self.selected_worktree().map(|w| w.path.clone())
+		else {
+			return Ok(());
+		};
+		// it may have been removed since the list was loaded
+		if !path.join(".git").exists() {
+			self.update_branches()?;
+			anyhow::bail!("worktree is missing: {}", path.display());
+		}
+		self.open_worktree(path);
+
+		Ok(())
+	}
+
+	fn open_worktree(&mut self, path: PathBuf) {
+		self.hide();
+		self.queue.push(InternalEvent::OpenRepoPath {
+			repo: RepoPath::Path(path),
+		});
 	}
 
 	fn merge_branch(&mut self) -> Result<()> {
@@ -388,11 +481,11 @@ impl BranchListPopup {
 		}
 	}
 
-	const fn get_branch_type(&self) -> BranchType {
-		if self.local {
-			BranchType::Local
-		} else {
+	fn get_branch_type(&self) -> BranchType {
+		if self.tab == ListTab::Remote {
 			BranchType::Remote
+		} else {
+			BranchType::Local
 		}
 	}
 
@@ -441,9 +534,8 @@ impl BranchListPopup {
 				.saturating_sub(self.current_height.get()),
 			ScrollType::Home => 0,
 			ScrollType::End => {
-				let num_branches: u16 =
-					self.branches.len().try_into()?;
-				num_branches.saturating_sub(1)
+				let num_entries: u16 = self.len().try_into()?;
+				num_entries.saturating_sub(1)
 			}
 		};
 
@@ -453,11 +545,11 @@ impl BranchListPopup {
 	}
 
 	fn set_selection(&mut self, selection: u16) -> Result<()> {
-		let num_branches: u16 = self.branches.len().try_into()?;
-		let num_branches = num_branches.saturating_sub(1);
+		let num_entries: u16 = self.len().try_into()?;
+		let num_entries = num_entries.saturating_sub(1);
 
-		let selection = if selection > num_branches {
-			num_branches
+		let selection = if selection > num_entries {
+			num_entries
 		} else {
 			selection
 		};
@@ -576,10 +668,112 @@ impl BranchListPopup {
 		Text::from(txt)
 	}
 
+	fn get_worktree_text(
+		&self,
+		theme: &SharedTheme,
+		width_available: u16,
+		height: usize,
+	) -> Text<'_> {
+		let branch_length = usize::from(width_available) * 30 / 100;
+		// marker, hash, state and separators
+		let path_length = usize::from(width_available)
+			.saturating_sub(branch_length + 20);
+
+		let lines = self
+			.worktrees
+			.iter()
+			.enumerate()
+			.skip(self.scroll.get_top())
+			.take(height)
+			.map(|(i, worktree)| {
+				let selected = usize::from(self.selection) == i;
+				let marker =
+					if worktree.is_current { '*' } else { ' ' };
+				let branch = ellipsis_trim_start(
+					worktree
+						.branch
+						.as_deref()
+						.unwrap_or("(detached)"),
+					branch_length,
+				);
+				let head = worktree.head.as_ref().map_or_else(
+					|| "-------".to_string(),
+					CommitId::get_short_string,
+				);
+				let state = if !worktree.is_valid {
+					"missing"
+				} else if worktree.is_locked {
+					"locked"
+				} else if worktree.is_current {
+					"current"
+				} else {
+					""
+				};
+				let path = worktree.path.to_string_lossy();
+
+				Line::from(vec![
+					Span::styled(
+						format!("{marker} "),
+						theme.commit_author(selected),
+					),
+					Span::styled(
+						format!("{branch:branch_length$} "),
+						theme.branch(selected, worktree.is_current),
+					),
+					Span::styled(
+						format!("{head:7} "),
+						theme.commit_hash(selected),
+					),
+					Span::styled(
+						format!("{state:7} "),
+						theme.text(false, selected),
+					),
+					Span::styled(
+						ellipsis_trim_start(&path, path_length)
+							.into_owned(),
+						theme.text(true, selected),
+					),
+				])
+			})
+			.collect::<Vec<_>>();
+
+		Text::from(lines)
+	}
+
+	// a branch can only be checked out in one worktree at a time
+	fn other_worktree_of_selected_branch(
+		&self,
+	) -> Result<Option<WorktreeInfo>> {
+		if self.tab != ListTab::Local
+			|| self.selection_is_cur_branch()
+		{
+			return Ok(None);
+		}
+
+		let name = &self.branches[usize::from(self.selection)].name;
+
+		Ok(get_worktrees(&self.repo.borrow())?.into_iter().find(
+			|w| !w.is_current && w.branch.as_ref() == Some(name),
+		))
+	}
+
 	///
 	fn switch_to_selected_branch(&mut self) -> Result<()> {
 		if !self.valid_selection() {
 			anyhow::bail!("no valid branch selected");
+		}
+
+		if let Some(worktree) =
+			self.other_worktree_of_selected_branch()?
+		{
+			if !worktree.is_valid {
+				anyhow::bail!(
+					"branch is checked out in a missing worktree: {}",
+					worktree.path.display()
+				);
+			}
+			self.open_worktree(worktree.path);
+			return Ok(());
 		}
 
 		let status = sync::status::get_status(
@@ -591,7 +785,7 @@ impl BranchListPopup {
 
 		let selected_branch = &self.branches[self.selection as usize];
 		if status.is_empty() {
-			if self.local {
+			if self.tab == ListTab::Local {
 				checkout_branch(
 					&self.repo.borrow(),
 					&selected_branch.name,
@@ -602,7 +796,7 @@ impl BranchListPopup {
 					&self.repo.borrow(),
 					selected_branch,
 				)?;
-				self.local = true;
+				self.tab = ListTab::Local;
 				self.update_branches()?;
 			}
 			self.queue.push(InternalEvent::Update(NeedsUpdate::ALL));
@@ -616,12 +810,10 @@ impl BranchListPopup {
 	}
 
 	fn draw_tabs(&self, f: &mut Frame, r: Rect) {
-		let tabs: Vec<Line> =
-			[Span::raw("Local"), Span::raw("Remote")]
-				.iter()
-				.cloned()
-				.map(Line::from)
-				.collect();
+		let tabs: Vec<Line> = ["Local", "Remote", "Worktrees"]
+			.into_iter()
+			.map(Line::from)
+			.collect();
 
 		f.render_widget(
 			Tabs::new(tabs)
@@ -633,7 +825,11 @@ impl BranchListPopup {
 				.style(self.theme.tab(false))
 				.highlight_style(self.theme.tab(true))
 				.divider(strings::tab_divider(&self.key_config))
-				.select(if self.local { 0 } else { 1 }),
+				.select(match self.tab {
+					ListTab::Local => 0,
+					ListTab::Remote => 1,
+					ListTab::Worktrees => 2,
+				}),
 			r,
 		);
 	}
@@ -644,17 +840,22 @@ impl BranchListPopup {
 
 		self.scroll.update(
 			self.selection as usize,
-			self.branches.len(),
+			self.len(),
 			height_in_lines,
 		);
 
-		f.render_widget(
-			Paragraph::new(self.get_text(
+		let text = if self.tab == ListTab::Worktrees {
+			self.get_worktree_text(
 				&self.theme,
 				r.width,
 				height_in_lines,
-			))
-			.alignment(Alignment::Left),
+			)
+		} else {
+			self.get_text(&self.theme, r.width, height_in_lines)
+		};
+
+		f.render_widget(
+			Paragraph::new(text).alignment(Alignment::Left),
 			r,
 		);
 
@@ -681,7 +882,7 @@ impl BranchListPopup {
 			self.branches[self.selection as usize].reference.clone();
 
 		self.queue.push(InternalEvent::ConfirmAction(
-			if self.local {
+			if self.tab == ListTab::Local {
 				Action::DeleteLocalBranch(reference)
 			} else {
 				Action::DeleteRemoteBranch(reference)
@@ -691,6 +892,8 @@ impl BranchListPopup {
 
 	fn add_commands_internal(&self, out: &mut Vec<CommandInfo>) {
 		let selection_is_cur_branch = self.selection_is_cur_branch();
+		let is_local = self.tab == ListTab::Local;
+		let is_branches = self.tab != ListTab::Worktrees;
 
 		out.push(CommandInfo::new(
 			strings::commands::scroll(&self.key_config),
@@ -706,20 +909,24 @@ impl BranchListPopup {
 
 		out.push(CommandInfo::new(
 			strings::commands::commit_details_open(&self.key_config),
-			true,
-			true,
+			is_branches,
+			is_branches,
 		));
 
 		out.push(CommandInfo::new(
 			strings::commands::compare_with_head(&self.key_config),
-			!selection_is_cur_branch,
-			true,
+			!selection_is_cur_branch && is_branches,
+			is_branches,
 		));
 
 		out.push(CommandInfo::new(
 			strings::commands::toggle_branch_popup(
 				&self.key_config,
-				self.local,
+				match self.tab.next() {
+					ListTab::Local => "Local",
+					ListTab::Remote => "Remote",
+					ListTab::Worktrees => "Worktrees",
+				},
 			),
 			true,
 			true,
@@ -728,7 +935,13 @@ impl BranchListPopup {
 		out.push(CommandInfo::new(
 			strings::commands::select_branch_popup(&self.key_config),
 			!selection_is_cur_branch && self.valid_selection(),
-			true,
+			is_branches,
+		));
+
+		out.push(CommandInfo::new(
+			strings::commands::open_worktree(&self.key_config),
+			self.can_open_selected_worktree(),
+			!is_branches,
 		));
 
 		out.push(CommandInfo::new(
@@ -736,31 +949,31 @@ impl BranchListPopup {
 				&self.key_config,
 			),
 			true,
-			self.local,
+			is_local,
 		));
 
 		out.push(CommandInfo::new(
 			strings::commands::delete_branch_popup(&self.key_config),
-			!selection_is_cur_branch,
-			true,
+			!selection_is_cur_branch && is_branches,
+			is_branches,
 		));
 
 		out.push(CommandInfo::new(
 			strings::commands::merge_branch_popup(&self.key_config),
-			!selection_is_cur_branch,
-			true,
+			!selection_is_cur_branch && is_branches,
+			is_branches,
 		));
 
 		out.push(CommandInfo::new(
 			strings::commands::branch_popup_rebase(&self.key_config),
-			!selection_is_cur_branch,
-			true,
+			!selection_is_cur_branch && is_branches,
+			is_branches,
 		));
 
 		out.push(CommandInfo::new(
 			strings::commands::rename_branch_popup(&self.key_config),
 			true,
-			self.local,
+			is_local,
 		));
 
 		out.push(CommandInfo::new(
@@ -778,7 +991,7 @@ impl BranchListPopup {
 		out.push(CommandInfo::new(
 			strings::commands::reset_branch(&self.key_config),
 			self.valid_selection(),
-			true,
+			is_branches,
 		));
 
 		out.push(CommandInfo::new(
@@ -786,5 +999,211 @@ impl BranchListPopup {
 			true,
 			self.has_remotes,
 		));
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use asyncgit::sync::{commit, stage_add_file};
+	use crossterm::event::{KeyCode, KeyModifiers};
+	use git2_testing::repo_init;
+	use std::{fs, path::Path};
+	use tempfile::TempDir;
+
+	fn popup_on_linked_branch(
+		main: &Path,
+		linked: &Path,
+	) -> Result<(BranchListPopup, Queue)> {
+		let env = Environment::test_env();
+		*env.repo.borrow_mut() = RepoPath::Path(main.to_path_buf());
+		let mut popup = BranchListPopup::new(&env);
+		popup.open()?;
+		let idx = popup
+			.branches
+			.iter()
+			.position(|b| b.name == "linked")
+			.expect("linked branch listed");
+		popup.set_selection(idx.try_into()?)?;
+		assert!(popup
+			.other_worktree_of_selected_branch()?
+			.is_some_and(|w| w.path.canonicalize().ok()
+				== linked.canonicalize().ok()));
+
+		Ok((popup, env.queue))
+	}
+
+	#[test]
+	fn enter_on_branch_of_other_worktree_switches_to_it() -> Result<()>
+	{
+		let (main_dir, repo) = repo_init();
+		let parent = TempDir::new()?;
+		let linked = parent.path().join("linked");
+		repo.worktree("linked", &linked, None)?;
+
+		// make the trees differ so a checkout would be visible
+		let linked_repo = RepoPath::Path(linked.clone());
+		fs::write(linked.join("only-linked"), "x")?;
+		stage_add_file(&linked_repo, Path::new("only-linked"))?;
+		commit(&linked_repo, "linked")?;
+		let (mut popup, queue) =
+			popup_on_linked_branch(main_dir.path(), &linked)?;
+		let expect_switch = |popup: &mut BranchListPopup| {
+			popup.open()?;
+			popup.switch_to_selected_branch()?;
+			let Some(InternalEvent::OpenRepoPath {
+				repo: RepoPath::Path(path),
+			}) = queue.pop()
+			else {
+				anyhow::bail!("expected worktree to be queued");
+			};
+			assert_eq!(path.canonicalize()?, linked.canonicalize()?);
+			anyhow::Ok(())
+		};
+
+		expect_switch(&mut popup)?;
+		assert!(!main_dir.path().join("only-linked").exists());
+
+		// a dirty tree must not divert to the checkout options
+		fs::write(main_dir.path().join("untracked"), "x")?;
+		expect_switch(&mut popup)?;
+
+		// a missing worktree is blocked without touching the tree
+		fs::remove_file(main_dir.path().join("untracked"))?;
+		popup.open()?;
+		fs::remove_dir_all(&linked)?;
+		assert!(popup.switch_to_selected_branch().is_err());
+		assert!(queue.pop().is_none());
+		assert!(!main_dir.path().join("only-linked").exists());
+
+		Ok(())
+	}
+
+	fn press(
+		popup: &mut BranchListPopup,
+		code: KeyCode,
+		modifiers: KeyModifiers,
+	) -> Result<()> {
+		popup.event(&Event::Key(KeyEvent::new(code, modifiers)))?;
+		Ok(())
+	}
+
+	#[test]
+	fn invalid_worktree_row_ignores_all_actions() -> Result<()> {
+		let (main_dir, repo) = repo_init();
+		let parent = TempDir::new()?;
+		let linked = parent.path().join("linked");
+		repo.worktree("linked", &linked, None)?;
+		// stale remote branches would be actionable if not cleared
+		let head = repo.head()?.target().expect("head commit");
+		repo.reference("refs/remotes/origin/other", head, false, "")?;
+
+		let env = Environment::test_env();
+		*env.repo.borrow_mut() =
+			RepoPath::Path(main_dir.path().to_path_buf());
+		let mut popup = BranchListPopup::new(&env);
+		popup.open()?;
+
+		press(&mut popup, KeyCode::Tab, KeyModifiers::empty())?;
+		assert!(popup.tab == ListTab::Remote);
+		press(&mut popup, KeyCode::Tab, KeyModifiers::empty())?;
+		assert!(popup.tab == ListTab::Worktrees);
+
+		let idx = popup
+			.worktrees
+			.iter()
+			.position(|w| !w.is_current)
+			.expect("linked worktree listed");
+		popup.set_selection(idx.try_into()?)?;
+		// the path still exists, so only the flag can block it
+		popup.worktrees[idx].is_valid = false;
+
+		let keys = &env.key_config.keys;
+		for key in [
+			keys.enter,
+			keys.delete_branch,
+			keys.merge_branch,
+			keys.rebase_branch,
+			keys.rename_branch,
+			keys.reset_branch,
+			keys.create_branch,
+		] {
+			press(&mut popup, key.code, key.modifiers)?;
+			assert!(env.queue.pop().is_none(), "{key:?} acted");
+		}
+
+		press(&mut popup, KeyCode::Tab, KeyModifiers::empty())?;
+		assert!(popup.tab == ListTab::Local);
+
+		Ok(())
+	}
+
+	#[test]
+	fn worktree_removed_after_loading_is_not_opened() -> Result<()> {
+		let (main_dir, repo) = repo_init();
+		let parent = TempDir::new()?;
+		let linked = parent.path().join("linked");
+		repo.worktree("linked", &linked, None)?;
+
+		for remove_dir in [false, true] {
+			let env = Environment::test_env();
+			*env.repo.borrow_mut() =
+				RepoPath::Path(main_dir.path().to_path_buf());
+			let mut popup = BranchListPopup::new(&env);
+			popup.tab = ListTab::Worktrees;
+			popup.open()?;
+			let idx = popup
+				.worktrees
+				.iter()
+				.position(|w| !w.is_current)
+				.expect("linked worktree listed");
+			popup.set_selection(idx.try_into()?)?;
+			popup.worktrees[idx].is_valid = true;
+
+			if remove_dir {
+				fs::remove_dir_all(&linked)?;
+			} else {
+				fs::remove_file(linked.join(".git"))?;
+			}
+
+			assert!(popup.open_selected_worktree().is_err());
+			assert!(env.queue.pop().is_none());
+			assert!(!popup.worktrees[idx].is_valid);
+		}
+
+		Ok(())
+	}
+
+	#[test]
+	fn opening_a_linked_worktree_queues_its_repository_path(
+	) -> Result<()> {
+		let env = Environment::test_env();
+		let queue = env.queue.clone();
+		let mut popup = BranchListPopup::new(&env);
+		let linked = TempDir::new()?;
+		fs::write(linked.path().join(".git"), "")?;
+		let linked_path = linked.path().to_path_buf();
+		popup.tab = ListTab::Worktrees;
+		popup.worktrees.push(WorktreeInfo {
+			path: linked_path.clone(),
+			branch: Some("feature".to_string()),
+			head: None,
+			head_time: None,
+			is_current: false,
+			is_locked: false,
+			is_valid: true,
+		});
+
+		popup.open_selected_worktree()?;
+
+		let Some(InternalEvent::OpenRepoPath {
+			repo: RepoPath::Path(path),
+		}) = queue.pop()
+		else {
+			anyhow::bail!("expected selected worktree to be queued");
+		};
+		assert_eq!(path, linked_path);
+
+		Ok(())
 	}
 }

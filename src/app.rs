@@ -29,9 +29,7 @@ use crate::{
 	},
 	setup_popups,
 	strings::{self, ellipsis_trim_start, order},
-	tabs::{
-		FilesTab, Revlog, StashList, Stashing, Status, Worktrees,
-	},
+	tabs::{FilesTab, Revlog, StashList, Stashing, Status},
 	try_or_popup,
 	ui::style::{SharedTheme, Theme},
 	AsyncAppNotification, AsyncNotification,
@@ -109,7 +107,6 @@ pub struct App {
 	status_tab: Status,
 	stashing_tab: Stashing,
 	stashlist_tab: StashList,
-	worktrees_tab: Worktrees,
 	files_tab: FilesTab,
 	queue: Queue,
 	theme: SharedTheme,
@@ -248,7 +245,6 @@ impl App {
 			status_tab: Status::new(&env),
 			stashing_tab: Stashing::new(&env),
 			stashlist_tab: StashList::new(&env),
-			worktrees_tab: Worktrees::new(&env),
 			files_tab: FilesTab::new(&env, select_file),
 			checkout_option_popup: CheckoutOptionPopup::new(&env),
 			goto_line_popup: GotoLinePopup::new(&env),
@@ -264,6 +260,8 @@ impl App {
 			popup_stack: PopupStack::default(),
 		};
 
+		// saved options may name a tab that no longer exists
+		let tab = if tab < app.get_tabs().len() { tab } else { 0 };
 		app.set_tab(tab)?;
 		if let Some(commit_id) = initial_commit {
 			app.inspect_commit_popup
@@ -312,7 +310,6 @@ impl App {
 				2 => self.files_tab.draw(f, chunks_main[1])?,
 				3 => self.stashing_tab.draw(f, chunks_main[1])?,
 				4 => self.stashlist_tab.draw(f, chunks_main[1])?,
-				5 => self.worktrees_tab.draw(f, chunks_main[1])?,
 				_ => bail!("unknown tab"),
 			}
 		}
@@ -365,9 +362,6 @@ impl App {
 				) || key_match(
 					k,
 					self.key_config.keys.tab_stashes,
-				) || key_match(
-					k,
-					self.key_config.keys.tab_worktrees,
 				) {
 					self.switch_tab(k)?;
 					NeedsUpdate::COMMANDS
@@ -432,7 +426,6 @@ impl App {
 		self.files_tab.update()?;
 		self.stashing_tab.update()?;
 		self.stashlist_tab.update()?;
-		self.worktrees_tab.update()?;
 		self.reset_popup.update()?;
 
 		self.update_commands();
@@ -564,8 +557,7 @@ impl App {
 			status_tab,
 			files_tab,
 			stashing_tab,
-			stashlist_tab,
-			worktrees_tab
+			stashlist_tab
 		]
 	);
 
@@ -636,7 +628,6 @@ impl App {
 			&mut self.files_tab,
 			&mut self.stashing_tab,
 			&mut self.stashlist_tab,
-			&mut self.worktrees_tab,
 		]
 	}
 
@@ -662,8 +653,6 @@ impl App {
 			self.switch_to_tab(&AppTabs::Stashing)?;
 		} else if key_match(k, self.key_config.keys.tab_stashes) {
 			self.switch_to_tab(&AppTabs::Stashlist)?;
-		} else if key_match(k, self.key_config.keys.tab_worktrees) {
-			self.switch_to_tab(&AppTabs::Worktrees)?;
 		}
 
 		Ok(())
@@ -692,7 +681,6 @@ impl App {
 			AppTabs::Files => self.set_tab(2)?,
 			AppTabs::Stashing => self.set_tab(3)?,
 			AppTabs::Stashlist => self.set_tab(4)?,
-			AppTabs::Worktrees => self.set_tab(5)?,
 		}
 		Ok(())
 	}
@@ -1215,7 +1203,6 @@ impl App {
 			Span::raw(strings::tab_files(&self.key_config)),
 			Span::raw(strings::tab_stashing(&self.key_config)),
 			Span::raw(strings::tab_stashes(&self.key_config)),
-			Span::raw(strings::tab_worktrees(&self.key_config)),
 		];
 		let divider = strings::tab_divider(&self.key_config);
 

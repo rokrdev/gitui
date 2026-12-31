@@ -300,20 +300,45 @@ mod tests {
 		);
 
 		gitui.input_event(
-			key_config.keys.tab_worktrees.code,
-			key_config.keys.tab_worktrees.modifiers,
-		);
-		gitui.draw(&mut terminal).unwrap();
-
-		assert_snapshot!("app_worktrees_tab", terminal.backend());
-		assert_eq!(gitui.app.current_tab(), 5);
-
-		gitui.input_event(
 			key_config.keys.tab_status.code,
 			key_config.keys.tab_status.modifiers,
 		);
 		assert_eq!(gitui.app.current_tab(), 0);
 		gitui.drain_pending_git();
+	}
+
+	#[test]
+	fn gitui_falls_back_to_status_on_unknown_saved_tab(
+	) -> anyhow::Result<()> {
+		let (temp_dir, _repo) = repo_init_suffix(Some("-saved-tab"));
+		std::fs::write(
+			temp_dir.path().join(".git/gitui"),
+			"(tab: 5, diff: (ignore_whitespace: false, context: 3, \
+			 interhunk_lines: 0), status_show_untracked: None, \
+			 commit_msgs: [])",
+		)?;
+		let cliargs = CliArgs {
+			theme: PathBuf::from("theme.ron"),
+			select_file: None,
+			revision: None,
+			repo_path: RepoPath::Path(temp_dir.path().to_path_buf()),
+			notify_watcher: false,
+			key_bindings_path: None,
+			key_symbols_path: None,
+		};
+
+		let theme = Theme::init(&PathBuf::new());
+		let key_config = KeyConfig::default();
+		let mut gitui =
+			Gitui::new(cliargs, theme, &key_config, Updater::Ticker)?;
+		let mut terminal = Terminal::new(TestBackend::new(90, 12))?;
+
+		gitui.draw(&mut terminal)?;
+
+		assert_eq!(gitui.app.current_tab(), 0);
+		gitui.drain_pending_git();
+
+		Ok(())
 	}
 
 	#[test]

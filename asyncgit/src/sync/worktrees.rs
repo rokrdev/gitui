@@ -35,6 +35,7 @@ pub fn get_worktrees(
 	if let Some(path) = main_repo.workdir() {
 		result.push(worktree_info(
 			path.to_path_buf(),
+			main_repo.path(),
 			false,
 			true,
 			current_path.as_deref(),
@@ -50,10 +51,13 @@ pub fn get_worktrees(
 			linked.is_locked()?,
 			WorktreeLockStatus::Locked(_)
 		);
-		let is_valid = linked.validate().is_ok();
+		// validate() does not notice a removed `.git` file
+		let is_valid = linked.validate().is_ok()
+			&& linked.path().join(".git").exists();
 
 		result.push(worktree_info(
 			linked.path().to_path_buf(),
+			&main_repo.path().join("worktrees").join(name),
 			is_locked,
 			is_valid,
 			current_path.as_deref(),
@@ -74,12 +78,15 @@ pub fn get_worktrees(
 
 fn worktree_info(
 	path: PathBuf,
+	git_dir: &Path,
 	is_locked: bool,
 	is_valid: bool,
 	current_path: Option<&Path>,
 ) -> WorktreeInfo {
-	let (branch, head, head_time) =
-		Repository::open(&path).map_or((None, None, None), |repo| {
+	// a missing worktree still holds its branch, so read HEAD from the git dir
+	let (branch, head, head_time) = Repository::open(git_dir).map_or(
+		(None, None, None),
+		|repo| {
 			repo.head().map_or((None, None, None), |head| {
 				let branch = head
 					.is_branch()
@@ -90,12 +97,12 @@ fn worktree_info(
 				let commit = head.peel_to_commit().ok();
 				let head_time =
 					commit.as_ref().map(|c| c.time().seconds());
-				let commit =
-					commit.map(|c| CommitId::new(c.id()));
+				let commit = commit.map(|c| CommitId::new(c.id()));
 
 				(branch, commit, head_time)
 			})
-		});
+		},
+	);
 
 	WorktreeInfo {
 		is_current: current_path
@@ -149,6 +156,17 @@ mod tests {
 		assert_eq!(from_linked.len(), 2);
 		assert!(!from_linked[0].is_current);
 		assert!(from_linked[1].is_current);
+
+		std::fs::remove_file(
+			linked_parent.path().join("linked/.git"),
+		)?;
+		assert!(!get_worktrees(&main_repo_path)?[1].is_valid);
+
+		std::fs::remove_dir_all(linked_parent.path())?;
+		let missing = get_worktrees(&main_repo_path)?;
+
+		assert!(!missing[1].is_valid);
+		assert_eq!(missing[1].branch.as_deref(), Some("linked"));
 
 		Ok(())
 	}
