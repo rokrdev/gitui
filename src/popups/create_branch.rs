@@ -10,7 +10,7 @@ use crate::{
 	ui::style::SharedTheme,
 };
 use anyhow::Result;
-use asyncgit::sync::{self, RepoPathRef};
+use asyncgit::sync::{self, RepoPath, RepoPathRef};
 use crossterm::event::{Event, KeyCode, KeyEvent};
 use easy_cast::Cast;
 use ratatui::{layout::Rect, widgets::Paragraph, Frame};
@@ -22,6 +22,7 @@ pub struct CreateBranchPopup {
 	queue: Queue,
 	key_config: SharedKeyConfig,
 	theme: SharedTheme,
+	for_worktree: bool,
 }
 
 impl DrawableComponent for CreateBranchPopup {
@@ -81,7 +82,11 @@ impl Component for CreateBranchPopup {
 
 			if let Event::Key(e) = ev.as_ref() {
 				if key_match(e, self.key_config.keys.enter) {
-					self.create_branch();
+					if self.for_worktree {
+						self.create_worktree();
+					} else {
+						self.create_branch();
+					}
 				}
 
 				return Ok(EventState::Consumed);
@@ -120,14 +125,50 @@ impl CreateBranchPopup {
 			theme: env.theme.clone(),
 			key_config: env.key_config.clone(),
 			repo: env.repo.clone(),
+			for_worktree: false,
 		}
 	}
 
 	///
 	pub fn open(&mut self) -> Result<()> {
+		self.for_worktree = false;
+		self.input.set_title(strings::create_branch_popup_title(
+			&self.key_config,
+		));
 		self.show()?;
 
 		Ok(())
+	}
+
+	/// Ask for a branch name to add a worktree for.
+	pub fn open_worktree(&mut self) -> Result<()> {
+		self.for_worktree = true;
+		self.input.set_title(strings::create_worktree_popup_title());
+		self.show()?;
+
+		Ok(())
+	}
+
+	fn create_worktree(&mut self) {
+		let res = sync::create_worktree(
+			&self.repo.borrow(),
+			self.input.get_text(),
+		);
+
+		self.input.clear();
+		self.hide();
+
+		self.queue.push(match res {
+			Ok(path) => InternalEvent::OpenRepoPath {
+				repo: RepoPath::Path(path),
+			},
+			Err(e) => {
+				log::error!("create worktree: {e}");
+				InternalEvent::ShowErrorMsg(format!(
+					"create worktree error:\n{e}"
+				))
+			}
+		});
 	}
 
 	///

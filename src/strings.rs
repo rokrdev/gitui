@@ -1,6 +1,6 @@
-use std::borrow::Cow;
+use std::{borrow::Cow, path::Path};
 
-use asyncgit::sync::CommitId;
+use asyncgit::sync::{CommitId, WorktreeRisks};
 use unicode_truncate::UnicodeTruncateStr;
 use unicode_width::UnicodeWidthStr;
 
@@ -247,6 +247,55 @@ pub fn confirm_msg_delete_branch(
 	branch_ref: &str,
 ) -> String {
 	format!("Confirm deleting branch: '{branch_ref}' ?")
+}
+pub fn confirm_title_delete_worktree() -> String {
+	"Delete Worktree".to_string()
+}
+pub fn confirm_msg_delete_worktree(
+	path: &Path,
+	branch: Option<&str>,
+	is_valid: bool,
+) -> String {
+	let mut msg = String::new();
+	if branch.is_none() {
+		msg.push_str("HEAD is detached, commits not on a branch may be lost.\n");
+	}
+	msg.push_str(if is_valid {
+		"Ignored files are deleted too."
+	} else {
+		"Only the worktree entry is removed, no files are touched."
+	});
+	if let Some(branch) = branch {
+		msg = msg + "\nBranch '" + branch + "' is kept.";
+	}
+	format!(
+		"{msg}\nConfirm deleting worktree: '{}' ?",
+		path.display()
+	)
+}
+pub fn confirm_title_force_delete_worktree() -> String {
+	"Force Delete Worktree".to_string()
+}
+pub fn confirm_msg_force_delete_worktree(
+	path: &Path,
+	risks: WorktreeRisks,
+) -> String {
+	let mut msg = String::new();
+	if risks.locked {
+		msg.push_str("Warning: it is locked.\n");
+	}
+	if risks.dirty {
+		msg.push_str("Warning: it has uncommitted or untracked changes, or can't be read.\n");
+	}
+	if risks.submodules {
+		msg.push_str(
+			"Warning: unpushed submodule commits will be lost.\n",
+		);
+	}
+	format!("{msg}Delete '{}' anyway?", path.display())
+}
+pub fn create_worktree_popup_title() -> String {
+	"Worktree".to_string()
 }
 pub fn confirm_title_delete_remote_branch(
 	_key_config: &SharedKeyConfig,
@@ -597,6 +646,30 @@ pub mod commands {
 				key_config.get_hint(key_config.keys.enter),
 			),
 			"open selected worktree",
+			CMD_GROUP_BRANCHES,
+		)
+	}
+	pub fn create_worktree(
+		key_config: &SharedKeyConfig,
+	) -> CommandText {
+		CommandText::new(
+			format!(
+				"Create [{}]",
+				key_config.get_hint(key_config.keys.create_branch),
+			),
+			"create a worktree for a branch",
+			CMD_GROUP_BRANCHES,
+		)
+	}
+	pub fn delete_worktree(
+		key_config: &SharedKeyConfig,
+	) -> CommandText {
+		CommandText::new(
+			format!(
+				"Delete [{}]",
+				key_config.get_hint(key_config.keys.delete_branch),
+			),
+			"delete selected worktree",
 			CMD_GROUP_BRANCHES,
 		)
 	}
@@ -1966,5 +2039,67 @@ mod tests {
 			output,
 			"feature/auto-replace-spaces-in-branch-name"
 		);
+	}
+}
+
+#[cfg(test)]
+mod worktree_message_tests {
+	use super::*;
+
+	#[test]
+	fn delete_message_matches_the_worktree() {
+		let msg = |branch, is_valid| {
+			confirm_msg_delete_worktree(
+				Path::new("/wt"),
+				branch,
+				is_valid,
+			)
+		};
+		let detached =
+			"HEAD is detached, commits not on a branch may be lost";
+		let entry_only =
+			"Only the worktree entry is removed, no files are touched";
+
+		let normal = msg(Some("feature"), true);
+		assert!(normal.contains("Ignored files are deleted"));
+		assert!(normal.contains("'feature' is kept"));
+		assert!(!normal.contains(detached));
+		assert!(!normal.contains(entry_only));
+
+		let head = msg(None, true);
+		assert!(head.contains(detached));
+		assert!(!head.contains("is kept"));
+
+		let missing = msg(Some("feature"), false);
+		assert!(missing.contains(entry_only));
+		assert!(!missing.contains("Ignored files"));
+
+		assert!(msg(None, false).contains(detached));
+	}
+
+	#[test]
+	fn force_message_lists_each_risk() {
+		let lines = [
+			"it is locked",
+			"uncommitted or untracked changes",
+			"unpushed submodule commits will be lost",
+		];
+		for (idx, expected) in lines.iter().enumerate() {
+			let msg = confirm_msg_force_delete_worktree(
+				Path::new("/wt"),
+				WorktreeRisks {
+					locked: idx == 0,
+					dirty: idx == 1,
+					submodules: idx == 2,
+				},
+			);
+			for line in lines {
+				assert_eq!(
+					msg.contains(line),
+					line == *expected,
+					"{msg}"
+				);
+			}
+		}
 	}
 }

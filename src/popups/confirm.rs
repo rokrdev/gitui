@@ -35,7 +35,19 @@ impl DrawableComponent for ConfirmPopup {
 				self.theme.text_danger(),
 			);
 
-			let area = ui::centered_rect(50, 20, f.area());
+			// worktree warnings need more room to stay visible
+			let height = if matches!(
+				self.target,
+				Some(
+					Action::DeleteWorktree { .. }
+						| Action::ForceDeleteWorktree { .. }
+				)
+			) {
+				40
+			} else {
+				20
+			};
+			let area = ui::centered_rect(50, height, f.area());
 			f.render_widget(Clear, area);
 			f.render_widget(
 				popup_paragraph(&title, txt, &self.theme, true, true),
@@ -125,6 +137,7 @@ impl ConfirmPopup {
 		self.hide();
 	}
 
+	#[allow(clippy::too_many_lines)]
 	fn get_text(&self) -> (String, String) {
 		if let Some(ref a) = self.target {
 			return match a {
@@ -210,6 +223,25 @@ impl ConfirmPopup {
                     strings::confirm_title_abortrevert(),
                     strings::confirm_msg_revertchanges(),
                 ),
+				Action::DeleteWorktree {
+					path,
+					branch,
+					is_valid,
+					..
+				} => (
+					strings::confirm_title_delete_worktree(),
+					strings::confirm_msg_delete_worktree(
+						path,
+						branch.as_deref(),
+						*is_valid,
+					),
+				),
+				Action::ForceDeleteWorktree { path, risks, .. } => (
+					strings::confirm_title_force_delete_worktree(),
+					strings::confirm_msg_force_delete_worktree(
+						path, *risks,
+					),
+				),
                 Action::UndoCommit => (
                     strings::confirm_title_undo_commit(),
                     strings::confirm_msg_undo_commit(),

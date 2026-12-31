@@ -139,7 +139,7 @@ impl Component for BranchListPopup {
 	}
 
 	//TODO: cleanup
-	#[allow(clippy::cognitive_complexity)]
+	#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 	fn event(&mut self, ev: &Event) -> Result<EventState> {
 		if !self.visible {
 			return Ok(EventState::NotConsumed);
@@ -171,6 +171,9 @@ impl Component for BranchListPopup {
 				&& self.tab == ListTab::Local
 			{
 				self.queue.push(InternalEvent::CreateBranch);
+			} else if self.tab == ListTab::Worktrees
+				&& self.worktree_key_event(e)
+			{
 			} else if key_match(e, self.key_config.keys.rename_branch)
 				&& self.valid_selection()
 			{
@@ -427,6 +430,50 @@ impl BranchListPopup {
 			anyhow::bail!("worktree is missing: {}", path.display());
 		}
 		self.open_worktree(path);
+
+		Ok(())
+	}
+
+	fn worktree_key_event(&self, e: &KeyEvent) -> bool {
+		if key_match(e, self.key_config.keys.create_branch) {
+			self.queue.push(InternalEvent::CreateWorktree);
+		} else if key_match(e, self.key_config.keys.delete_branch) {
+			try_or_popup!(
+				self,
+				"delete worktree error:",
+				self.delete_selected_worktree()
+			);
+		} else {
+			return false;
+		}
+
+		true
+	}
+
+	fn can_delete_selected_worktree(&self) -> bool {
+		self.selected_worktree()
+			.is_some_and(|w| w.name.is_some() && !w.is_current)
+	}
+
+	fn delete_selected_worktree(&self) -> Result<()> {
+		let Some(worktree) = self.selected_worktree() else {
+			return Ok(());
+		};
+		let Some(name) = worktree.name.clone() else {
+			anyhow::bail!("cannot delete the main worktree");
+		};
+		if worktree.is_current {
+			anyhow::bail!("cannot delete the current worktree");
+		}
+
+		self.queue.push(InternalEvent::ConfirmAction(
+			Action::DeleteWorktree {
+				name,
+				path: worktree.path.clone(),
+				branch: worktree.branch.clone(),
+				is_valid: worktree.is_valid,
+			},
+		));
 
 		Ok(())
 	}
@@ -890,6 +937,28 @@ impl BranchListPopup {
 		));
 	}
 
+	fn add_worktree_commands(&self, out: &mut Vec<CommandInfo>) {
+		let is_worktrees = self.tab == ListTab::Worktrees;
+
+		out.push(CommandInfo::new(
+			strings::commands::open_worktree(&self.key_config),
+			self.can_open_selected_worktree(),
+			is_worktrees,
+		));
+
+		out.push(CommandInfo::new(
+			strings::commands::create_worktree(&self.key_config),
+			true,
+			is_worktrees,
+		));
+
+		out.push(CommandInfo::new(
+			strings::commands::delete_worktree(&self.key_config),
+			self.can_delete_selected_worktree(),
+			is_worktrees,
+		));
+	}
+
 	fn add_commands_internal(&self, out: &mut Vec<CommandInfo>) {
 		let selection_is_cur_branch = self.selection_is_cur_branch();
 		let is_local = self.tab == ListTab::Local;
@@ -938,11 +1007,7 @@ impl BranchListPopup {
 			is_branches,
 		));
 
-		out.push(CommandInfo::new(
-			strings::commands::open_worktree(&self.key_config),
-			self.can_open_selected_worktree(),
-			!is_branches,
-		));
+		self.add_worktree_commands(out);
 
 		out.push(CommandInfo::new(
 			strings::commands::open_branch_create_popup(
@@ -1121,12 +1186,10 @@ mod tests {
 		let keys = &env.key_config.keys;
 		for key in [
 			keys.enter,
-			keys.delete_branch,
 			keys.merge_branch,
 			keys.rebase_branch,
 			keys.rename_branch,
 			keys.reset_branch,
-			keys.create_branch,
 		] {
 			press(&mut popup, key.code, key.modifiers)?;
 			assert!(env.queue.pop().is_none(), "{key:?} acted");
@@ -1175,6 +1238,62 @@ mod tests {
 	}
 
 	#[test]
+	fn create_and_delete_keys_on_worktrees_tab() -> Result<()> {
+		let (_main_dir, repo) = repo_init();
+		let parent = TempDir::new()?;
+		let current = parent.path().join("current");
+		repo.worktree("current", &current, None)?;
+		repo.worktree("other", &parent.path().join("other"), None)?;
+
+		// from a linked worktree, so main and current differ
+		let env = Environment::test_env();
+		*env.repo.borrow_mut() = RepoPath::Path(current);
+		let mut popup = BranchListPopup::new(&env);
+		popup.tab = ListTab::Worktrees;
+		popup.open()?;
+		let keys = &env.key_config.keys;
+
+		let create = keys.create_branch;
+		press(&mut popup, create.code, create.modifiers)?;
+		assert!(matches!(
+			env.queue.pop(),
+			Some(InternalEvent::CreateWorktree)
+		));
+
+		assert_eq!(popup.worktrees.len(), 3);
+		for (idx, worktree) in
+			popup.worktrees.clone().iter().enumerate()
+		{
+			popup.set_selection(idx.try_into()?)?;
+			let delete = keys.delete_branch;
+			press(&mut popup, delete.code, delete.modifiers)?;
+			let event = env.queue.pop();
+
+			if worktree.name.as_deref() == Some("other") {
+				assert!(matches!(
+					event,
+					Some(InternalEvent::ConfirmAction(
+						Action::DeleteWorktree { name, path, .. },
+					)) if name == "other" && path == worktree.path
+				));
+			} else {
+				let expected = if worktree.name.is_none() {
+					"main worktree"
+				} else {
+					"current worktree"
+				};
+				assert!(matches!(
+					event,
+					Some(InternalEvent::ShowErrorMsg(msg))
+						if msg.contains(expected)
+				));
+			}
+		}
+
+		Ok(())
+	}
+
+	#[test]
 	fn opening_a_linked_worktree_queues_its_repository_path(
 	) -> Result<()> {
 		let env = Environment::test_env();
@@ -1185,6 +1304,7 @@ mod tests {
 		let linked_path = linked.path().to_path_buf();
 		popup.tab = ListTab::Worktrees;
 		popup.worktrees.push(WorktreeInfo {
+			name: Some("linked".to_string()),
 			path: linked_path.clone(),
 			branch: Some("feature".to_string()),
 			head: None,

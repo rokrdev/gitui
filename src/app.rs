@@ -39,7 +39,7 @@ use asyncgit::{
 	sync::{
 		self,
 		utils::{repo_work_dir, undo_last_commit},
-		RepoPath, RepoPathRef,
+		RepoPath, RepoPathRef, WorktreeRemoval, WorktreeRisks,
 	},
 	AsyncGitNotification, PushType,
 };
@@ -814,6 +814,9 @@ impl App {
 			InternalEvent::CreateBranch => {
 				self.create_branch_popup.open()?;
 			}
+			InternalEvent::CreateWorktree => {
+				self.create_branch_popup.open_worktree()?;
+			}
 			InternalEvent::RenameBranch(branch_ref, cur_name) => {
 				self.rename_branch_popup
 					.open(branch_ref, cur_name)?;
@@ -1020,6 +1023,13 @@ impl App {
 
 				self.select_branch_popup.update_branches()?;
 			}
+			action @ (Action::DeleteWorktree { .. }
+			| Action::ForceDeleteWorktree { .. }) => {
+				if let Some(delete) = worktree_delete(action) {
+					self.delete_worktree(delete)?;
+				}
+				flags.insert(NeedsUpdate::ALL);
+			}
 			Action::DeleteRemoteBranch(branch_ref) => {
 				self.delete_remote_branch(&branch_ref)?;
 			}
@@ -1109,6 +1119,27 @@ impl App {
 				},
 			),
 		);
+
+		self.select_branch_popup.update_branches()?;
+
+		Ok(())
+	}
+
+	fn delete_worktree(
+		&mut self,
+		delete: WorktreeDelete,
+	) -> Result<()> {
+		let res = sync::remove_worktree(
+			&self.repo.borrow(),
+			&delete.name,
+			&delete.path,
+			delete.entry_only,
+			delete.accepted,
+		);
+
+		if let Some(event) = worktree_removal_event(delete, res) {
+			self.queue.push(event);
+		}
 
 		self.select_branch_popup.update_branches()?;
 
@@ -1255,5 +1286,131 @@ impl App {
 			.alignment(Alignment::Right),
 			text_area,
 		);
+	}
+}
+
+struct WorktreeDelete {
+	name: String,
+	path: PathBuf,
+	entry_only: bool,
+	accepted: WorktreeRisks,
+}
+
+fn worktree_delete(action: Action) -> Option<WorktreeDelete> {
+	match action {
+		Action::DeleteWorktree {
+			name,
+			path,
+			is_valid,
+			..
+		} => Some(WorktreeDelete {
+			name,
+			path,
+			entry_only: !is_valid,
+			accepted: WorktreeRisks::default(),
+		}),
+		Action::ForceDeleteWorktree {
+			name,
+			path,
+			entry_only,
+			risks,
+		} => Some(WorktreeDelete {
+			name,
+			path,
+			entry_only,
+			accepted: risks,
+		}),
+		_ => None,
+	}
+}
+
+/// Turn a removal result into what has to happen next, if anything.
+fn worktree_removal_event(
+	delete: WorktreeDelete,
+	result: asyncgit::Result<WorktreeRemoval>,
+) -> Option<InternalEvent> {
+	match result {
+		Ok(WorktreeRemoval::Removed) => None,
+		Ok(WorktreeRemoval::NeedsForce(risks)) => {
+			Some(InternalEvent::ConfirmAction(
+				Action::ForceDeleteWorktree {
+					name: delete.name,
+					path: delete.path,
+					entry_only: delete.entry_only,
+					risks,
+				},
+			))
+		}
+		Err(e) => {
+			log::error!("delete worktree: {e}");
+			Some(InternalEvent::ShowErrorMsg(format!(
+				"delete worktree error:\n{e}"
+			)))
+		}
+	}
+}
+
+#[cfg(test)]
+mod worktree_removal_tests {
+	use super::*;
+
+	const RISKS: WorktreeRisks = WorktreeRisks {
+		dirty: false,
+		locked: true,
+		submodules: true,
+	};
+
+	fn confirmed(is_valid: bool) -> WorktreeDelete {
+		worktree_delete(Action::DeleteWorktree {
+			name: "wt".into(),
+			path: "/wt".into(),
+			branch: None,
+			is_valid,
+		})
+		.expect("a worktree action")
+	}
+
+	#[test]
+	fn first_confirmation_accepts_no_risk() {
+		let delete = confirmed(true);
+
+		assert_eq!(delete.name, "wt");
+		assert_eq!(delete.path, Path::new("/wt"));
+		assert_eq!(delete.accepted, WorktreeRisks::default());
+		assert!(!delete.entry_only);
+		assert!(confirmed(false).entry_only);
+	}
+
+	#[test]
+	fn second_confirmation_passes_on_the_reported_risks() {
+		for is_valid in [true, false] {
+			let Some(InternalEvent::ConfirmAction(action)) =
+				worktree_removal_event(
+					confirmed(is_valid),
+					Ok(WorktreeRemoval::NeedsForce(RISKS)),
+				)
+			else {
+				panic!("expected another confirmation");
+			};
+			let delete =
+				worktree_delete(action).expect("a worktree action");
+
+			assert_eq!(delete.name, "wt");
+			assert_eq!(delete.path, Path::new("/wt"));
+			assert_eq!(delete.accepted, RISKS);
+			assert_eq!(delete.entry_only, !is_valid);
+		}
+	}
+
+	#[test]
+	fn removal_results_without_a_question() {
+		let event =
+			|result| worktree_removal_event(confirmed(true), result);
+
+		assert!(event(Ok(WorktreeRemoval::Removed)).is_none());
+		assert!(matches!(
+			event(Err(asyncgit::Error::NoWorkDir)),
+			Some(InternalEvent::ShowErrorMsg(_))
+		));
 	}
 }

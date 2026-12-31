@@ -9,7 +9,7 @@ use crate::{
 use asyncgit::{
 	sync::{
 		diff::DiffLinePosition, BranchInfo, CommitId,
-		LogFilterSearchOptions,
+		LogFilterSearchOptions, WorktreeRisks,
 	},
 	PushType,
 };
@@ -53,11 +53,26 @@ pub enum Action {
 	DeleteRemoteTag(String, String),
 	DeleteRemote(String),
 	ForcePush(String, bool),
-	PullMerge { incoming: usize, rebase: bool },
+	PullMerge {
+		incoming: usize,
+		rebase: bool,
+	},
 	AbortMerge,
 	AbortRebase,
 	AbortRevert,
 	UndoCommit,
+	DeleteWorktree {
+		name: String,
+		path: PathBuf,
+		branch: Option<String>,
+		is_valid: bool,
+	},
+	ForceDeleteWorktree {
+		name: String,
+		path: PathBuf,
+		entry_only: bool,
+		risks: WorktreeRisks,
+	},
 }
 
 #[derive(Debug)]
@@ -112,6 +127,8 @@ pub enum InternalEvent {
 	Tags,
 	///
 	CreateBranch,
+	///
+	CreateWorktree,
 	///
 	RenameRemote(String),
 	///
